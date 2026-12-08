@@ -6,6 +6,8 @@ import { createServer as createViteServer } from "vite";
 import { initializeApp as initAdminApp, getApps as getAdminApps } from "firebase-admin/app";
 import { getAuth as getAdminAuth } from "firebase-admin/auth";
 import firebaseConfig from "./firebase-applet-config.json";
+import { cert } from "firebase-admin/app";
+import { getFirestore, FieldValue } from "firebase-admin/firestore";
 
 const app = express();
 
@@ -22,7 +24,8 @@ app.use(express.urlencoded({ extended: true, limit: "50mb" }));
 
 const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || (firebaseConfig as any).projectId;
 if (getAdminApps().length === 0) {
-  initAdminApp({ projectId: FIREBASE_PROJECT_ID });
+  const sa = process.env.FIREBASE_SERVICE_ACCOUNT;
+  initAdminApp(sa ? { credential: cert(JSON.parse(sa)), projectId: FIREBASE_PROJECT_ID } : { projectId: FIREBASE_PROJECT_ID });
 }
 
 interface AuthedUser {
@@ -798,6 +801,60 @@ Se un task menziona 'Call', 'Meeting', 'Riunione', 'Incontro', 'Demo', 'Allineam
   }
 });
 
+// ===== Piani e limiti mensili (salvati su Firestore) =====
+const PLANS = {
+  free: { seconds: 180 * 60, chats: 10, maxRecordingSec: 60 * 60 },
+  pro: { seconds: 20 * 3600, chats: 200, maxRecordingSec: 2 * 3600 },
+  max: { seconds: 80 * 3600, chats: 1000, maxRecordingSec: 4 * 3600 },
+};
+
+// Piano: subscriptions/{uid}.plan - Consumo: usage/{uid_AAAA-MM}
+const usageRef = (uid: string) =>
+  getFirestore().collection("usage").doc(`${uid}_${new Date().toISOString().slice(0, 7)}`);
+
+async function getQuota(uid: string) {
+  const [sub, use] = await Promise.all([
+    getFirestore().collection("subscriptions").doc(uid).get(),
+    usageRef(uid).get(),
+  ]);
+  const raw = sub.data()?.plan;
+  const plan: keyof typeof PLANS = raw === "pro" || raw === "max" ? raw : "free";
+  return {
+    plan,
+    limits: PLANS[plan],
+    seconds: Number(use.data()?.seconds) || 0,
+    chats: Number(use.data()?.chats) || 0,
+  };
+}
+
+const addUsage = (uid: string, field: "seconds" | "chats", amount: number) =>
+  usageRef(uid).set({ [field]: FieldValue.increment(amount) }, { merge: true });
+
+app.get("/api/usage", async (req, res) => {
+  try {
+    res.json({ success: true, ...(await getQuota(req.authUser!.uid)) });
+  } catch (err) {
+    console.error("[usage]", err);
+    res.status(500).json({ success: false, error: "Impossibile leggere i consumi." });
+  }
+});
+
+app.use("/api/chat", async (req, res, next) => {
+  if (req.method !== "POST") return next();
+  try {
+    const uid = req.authUser!.uid;
+    const q = await getQuota(uid);
+    if (q.chats >= q.limits.chats) {
+      return res.status(429).json({ success: false, error: "Hai esaurito le domande AI di questo mese.", code: "CHAT_LIMIT" });
+    }
+    await addUsage(uid, "chats", 1);
+    next();
+  } catch (err) {
+    console.error("[chat-limit]", err);
+    res.status(500).json({ success: false, error: "Impossibile verificare il piano." });
+  }
+});
+
 app.post("/api/chat", async (req, res) => {
   try {
     const { question, transcript, summary, meetingTitle } = req.body;
@@ -841,27 +898,8 @@ const GROQ_TRANSCRIBE_URL = "https://api.groq.com/openai/v1/audio/transcriptions
 const GROQ_WHISPER_MODEL = process.env.GROQ_WHISPER_MODEL || "whisper-large-v3";
 const GROQ_API_KEY =
   process.env.GROQ_API_KEY || (/groq\.com/i.test(OLLAMA_BASE_URL) ? process.env.OLLAMA_API_KEY || "" : "");
-const TRANSCRIBE_DAILY_LIMIT_SEC = Number(process.env.TRANSCRIBE_DAILY_LIMIT_SEC) || 60 * 60;
 const TRANSCRIBE_MAX_BYTES = 25 * 1024 * 1024;
 const TRANSCRIBE_TIMEOUT_MS = Number(process.env.TRANSCRIBE_TIMEOUT_MS) || 120_000;
-
-const transcribeUsage = new Map<string, { day: string; seconds: number }>();
-
-function utcDay(): string {
-  return new Date().toISOString().slice(0, 10);
-}
-function getTranscribeUsed(uid: string): number {
-  const u = transcribeUsage.get(uid);
-  return u && u.day === utcDay() ? u.seconds : 0;
-}
-function addTranscribeUsed(uid: string, seconds: number): void {
-  transcribeUsage.set(uid, { day: utcDay(), seconds: getTranscribeUsed(uid) + seconds });
-}
-
-setInterval(() => {
-  const day = utcDay();
-  for (const [uid, u] of transcribeUsage) if (u.day !== day) transcribeUsage.delete(uid);
-}, 60 * 60 * 1000).unref();
 
 const AUDIO_EXTENSIONS: Record<string, string> = {
   "audio/webm": "webm",
@@ -894,12 +932,12 @@ app.post(
       }
 
       const uid = req.authUser!.uid;
-      const used = getTranscribeUsed(uid);
-      if (used >= TRANSCRIBE_DAILY_LIMIT_SEC) {
+      const quota = await getQuota(uid);
+      if (quota.seconds >= quota.limits.seconds) {
         return res.status(429).json({
           success: false,
-          error: `Hai raggiunto il limite giornaliero di trascrizione (${Math.round(TRANSCRIBE_DAILY_LIMIT_SEC / 60)} minuti). Riprova domani.`,
-          code: "TRANSCRIBE_DAILY_LIMIT",
+          error: `Hai raggiunto il limite mensile di trascrizione (${quota.limits.seconds / 60} minuti).`,
+          code: "TRANSCRIBE_MONTHLY_LIMIT",
         });
       }
 
@@ -956,13 +994,13 @@ app.post(
       const text = typeof data?.text === "string" ? data.text.trim() : "";
       const realDuration = Number(data?.duration);
       const charged = Math.max(10, Math.ceil(realDuration > 0 ? realDuration : declared > 0 ? declared : 10));
-      addTranscribeUsed(uid, charged);
+      await addUsage(uid, "seconds", charged);
 
       return res.json({
         success: true,
         text,
         durationSec: realDuration > 0 ? realDuration : undefined,
-        remainingSec: Math.max(0, TRANSCRIBE_DAILY_LIMIT_SEC - getTranscribeUsed(uid)),
+        remainingSec: Math.max(0, quota.limits.seconds - quota.seconds - charged),
       });
     } catch (err: any) {
       if (err?.name === "AbortError") {
