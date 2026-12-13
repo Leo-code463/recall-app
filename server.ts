@@ -999,6 +999,9 @@ app.post(
       return res.json({
         success: true,
         text,
+        segments: Array.isArray(data?.segments)
+  ? data.segments.map((s: any) => ({ start: s.start, end: s.end, text: String(s.text || "").trim() }))
+  : [],
         durationSec: realDuration > 0 ? realDuration : undefined,
         remainingSec: Math.max(0, quota.limits.seconds - quota.seconds - charged),
       });
