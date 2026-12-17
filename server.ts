@@ -78,7 +78,10 @@ function makeAuthMiddleware(allowUnverified: boolean) {
 const requireAuth = makeAuthMiddleware(false);
 const requireAuthAllowUnverified = makeAuthMiddleware(true);
 
-const UNVERIFIED_OK_ROUTES = new Set<string>();
+const UNVERIFIED_OK_ROUTES = new Set<string>([
+  "GET /friends/list",
+  "POST /shares",
+]);
 
 app.use("/api", (req, res, next) => {
   const key = `${req.method} ${req.path}`;
@@ -1475,15 +1478,55 @@ app.post("/api/friends/respond", (req, res) => {
   }
 });
 
-app.get("/api/friends/list", (req, res) => {
+app.get("/api/friends/list", async (req, res) => {
   try {
     const normEmail = req.authUser!.email;
+    const uid = req.authUser!.uid;
     const db = readDB();
 
     const friends: Array<{ friendshipId: string; email: string; name: string; avatarUrl?: string; createdAt: string; creditsEarned: number }> = [];
     const receivedPending: Array<{ friendshipId: string; email: string; name: string; avatarUrl?: string; createdAt: string }> = [];
     const sentPending: Array<{ friendshipId: string; email: string; name: string; createdAt: string; registered: boolean }> = [];
 
+    // The Flutter app stores friendships directly in Firestore. Read that same
+    // source so the website never shows a separate, empty list of friends.
+    const appFriendships = await getFirestore()
+      .collection("friendships")
+      .where("users", "arrayContains", uid)
+      .get();
+
+    if (!appFriendships.empty) {
+      for (const friendshipDoc of appFriendships.docs) {
+        const friendship = friendshipDoc.data();
+        const members = Array.isArray(friendship["users"])
+          ? friendship["users"].filter((member: unknown): member is string => typeof member === "string")
+          : [];
+        const otherUid = members.find((member: string) => member !== uid);
+        if (!otherUid) continue;
+
+        const profile = (await getFirestore().collection("users").doc(otherUid).get()).data();
+        if (!profile) continue;
+        const email = cleanText(profile["email"], 254).toLowerCase();
+        if (!email) continue;
+        const name = cleanText(profile["name"], 80) || email.split("@")[0];
+        const avatarUrl = cleanText(profile["avatarUrl"], 500) || undefined;
+        const createdAt = typeof friendship["createdAt"] === "string" ? friendship["createdAt"] : "";
+        const status = friendship["status"] === "accepted" ? "accepted" : "pending";
+
+        if (status === "accepted") {
+          friends.push({ friendshipId: friendshipDoc.id, email, name, avatarUrl, createdAt, creditsEarned: 0 });
+        } else if (friendship["requesterId"] === uid) {
+          sentPending.push({ friendshipId: friendshipDoc.id, email, name, createdAt, registered: true });
+        } else {
+          receivedPending.push({ friendshipId: friendshipDoc.id, email, name, avatarUrl, createdAt });
+        }
+      }
+
+      friends.sort((a, b) => a.name.localeCompare(b.name, "it"));
+      return res.json({ success: true, friends, receivedPending, sentPending });
+    }
+
+    // Compatibility for accounts that used the older Render-only friend list.
     db.friendships.forEach((f) => {
       if (f.status === "accepted") {
         if (f.senderEmail === normEmail) {
@@ -1767,12 +1810,27 @@ app.delete("/api/meetings/:id", async (req, res) => {
 
 const SHARE_MAX_CHARS = 600_000;
 
-function areFriends(db: DB, a: string, b: string): boolean {
-  return db.friendships.some(
+async function areFriends(db: DB, ownerUid: string, a: string, b: string): Promise<boolean> {
+  const legacyFriend = db.friendships.some(
     (f) =>
       f.status === "accepted" &&
       ((f.senderEmail === a && f.receiverEmail === b) || (f.senderEmail === b && f.receiverEmail === a))
   );
+  if (legacyFriend) return true;
+
+  const targetUsers = await getFirestore().collection("users").where("email", "==", b).limit(1).get();
+  const targetUid = targetUsers.docs[0]?.id;
+  if (!targetUid || targetUid === ownerUid) return false;
+
+  const pairId = [ownerUid, targetUid].sort().join("_");
+  const friendshipDoc = await getFirestore().collection("friendships").doc(pairId).get();
+  const friendship = friendshipDoc.data();
+  const members = friendship?.["users"];
+  return friendshipDoc.exists &&
+    friendship?.["status"] === "accepted" &&
+    Array.isArray(members) &&
+    members.includes(ownerUid) &&
+    members.includes(targetUid);
 }
 
 function shareMeta(db: DB, sh: SharedConversation) {
@@ -1791,7 +1849,7 @@ function shareMeta(db: DB, sh: SharedConversation) {
   };
 }
 
-app.post("/api/shares", (req, res) => {
+app.post("/api/shares", async (req, res) => {
   try {
     const owner = req.authUser!.email;
     const friendEmail = cleanText(req.body?.friendEmail, 254).toLowerCase();
@@ -1806,7 +1864,7 @@ app.post("/api/shares", (req, res) => {
       return res.status(429).json({ success: false, error: "Troppe condivisioni ravvicinate. Riprova tra qualche minuto." });
     }
     const db = readDB();
-    if (!areFriends(db, owner, friendEmail)) {
+    if (!(await areFriends(db, req.authUser!.uid, owner, friendEmail))) {
       return res.status(403).json({ success: false, error: "Puoi condividere solo con i tuoi amici" });
     }
     const raw = JSON.stringify(meeting);
