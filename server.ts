@@ -2,6 +2,7 @@ import express from "express";
 import cors from "cors";
 import path from "path";
 import fs from "fs";
+import { randomBytes } from "crypto";
 import { createServer as createViteServer } from "vite";
 import { initializeApp as initAdminApp, getApps as getAdminApps } from "firebase-admin/app";
 import { getAuth as getAdminAuth } from "firebase-admin/auth";
@@ -85,6 +86,12 @@ app.use("/api", (req, res, next) => {
   if (UNVERIFIED_OK_ROUTES.has(key)) return requireAuthAllowUnverified(req, res, next);
   // Sincronizzazione registrazioni: basta un account Firebase valido, anche senza email verificata.
   if (req.path === "/meetings" || req.path.startsWith("/meetings/")) {
+    return requireAuthAllowUnverified(req, res, next);
+  }
+  // Link pubblici: la lettura non richiede account (il token segreto nel link è la credenziale),
+  // creazione ed eliminazione richiedono un account Firebase valido.
+  if (req.method === "GET" && /^\/share-links\/[A-Za-z0-9_-]{20,80}$/.test(req.path)) return next();
+  if (req.path === "/share-links" || req.path.startsWith("/share-links/")) {
     return requireAuthAllowUnverified(req, res, next);
   }
   return requireAuth(req, res, next);
@@ -1916,6 +1923,97 @@ app.delete("/api/shares/:id", (req, res) => {
   } catch (err: any) {
     console.error("[API error]", err);
     res.status(500).json({ success: false, error: "Errore interno del server" });
+  }
+});
+
+const SHARE_LINK_TOKEN_PATTERN = /^[A-Za-z0-9_-]{20,80}$/;
+
+function shareLinksRef() {
+  return getFirestore().collection("shareLinks");
+}
+
+// Crea (o aggiorna) il link pubblico di una registrazione. Un solo link per registrazione.
+app.post("/api/share-links", async (req, res) => {
+  try {
+    const rawMeeting = req.body?.meeting;
+    if (!rawMeeting || typeof rawMeeting !== "object" || Array.isArray(rawMeeting)) {
+      return res.status(400).json({ success: false, error: "Registrazione non valida" });
+    }
+    const meetingId = validMeetingId(rawMeeting.id);
+    if (!meetingId) {
+      return res.status(400).json({ success: false, error: "ID registrazione non valido" });
+    }
+    const raw = JSON.stringify(rawMeeting);
+    if (raw.length > SHARE_MAX_CHARS) {
+      return res.status(413).json({ success: false, error: "Conversazione troppo grande da condividere" });
+    }
+    const snapshot = JSON.parse(raw) as Record<string, any>;
+    delete snapshot.audioPath;
+    delete snapshot.userId;
+    delete snapshot.uid;
+    delete snapshot.ownerEmail;
+
+    const user = req.authUser!;
+    const existing = await shareLinksRef()
+      .where("ownerUid", "==", user.uid)
+      .where("meetingId", "==", meetingId)
+      .limit(1)
+      .get();
+    const token = existing.empty ? randomBytes(24).toString("base64url") : existing.docs[0].id;
+    const now = new Date().toISOString();
+    await shareLinksRef().doc(token).set({
+      ownerUid: user.uid,
+      ownerName: cleanText(user.name, 120) || user.email.split("@")[0],
+      meetingId,
+      title: cleanText(snapshot.title, 300) || "Conversazione",
+      meetingDate: cleanText(String(snapshot.createdAt || snapshot.date || ""), 40),
+      snapshot,
+      createdAt: existing.empty ? now : existing.docs[0].get("createdAt") || now,
+      updatedAt: now,
+    });
+    res.json({ success: true, token });
+  } catch (err: any) {
+    console.error("[Share links] Creazione non riuscita", err);
+    res.status(500).json({ success: false, error: "Errore creazione link" });
+  }
+});
+
+// Lettura pubblica: restituisce solo titolo, autore e contenuto della conversazione.
+app.get("/api/share-links/:token", async (req, res) => {
+  try {
+    const token = cleanText(req.params.token, 80);
+    if (!SHARE_LINK_TOKEN_PATTERN.test(token)) {
+      return res.status(404).json({ success: false, error: "Link non trovato" });
+    }
+    const doc = await shareLinksRef().doc(token).get();
+    const data = doc.data();
+    if (!doc.exists || !data) {
+      return res.status(404).json({ success: false, error: "Link non trovato" });
+    }
+    res.json({
+      success: true,
+      link: { title: data.title, meetingDate: data.meetingDate, ownerName: data.ownerName },
+      snapshot: data.snapshot,
+    });
+  } catch (err: any) {
+    console.error("[Share links] Lettura non riuscita", err);
+    res.status(500).json({ success: false, error: "Errore apertura link" });
+  }
+});
+
+app.delete("/api/share-links/:token", async (req, res) => {
+  try {
+    const token = cleanText(req.params.token, 80);
+    const ref = shareLinksRef().doc(token);
+    const doc = SHARE_LINK_TOKEN_PATTERN.test(token) ? await ref.get() : null;
+    if (!doc || !doc.exists || doc.get("ownerUid") !== req.authUser!.uid) {
+      return res.status(404).json({ success: false, error: "Link non trovato" });
+    }
+    await ref.delete();
+    res.json({ success: true });
+  } catch (err: any) {
+    console.error("[Share links] Eliminazione non riuscita", err);
+    res.status(500).json({ success: false, error: "Errore eliminazione link" });
   }
 });
 
