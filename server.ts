@@ -83,6 +83,10 @@ app.use("/api", (req, res, next) => {
   const key = `${req.method} ${req.path}`;
   if (PUBLIC_API_ROUTES.has(key)) return next();
   if (UNVERIFIED_OK_ROUTES.has(key)) return requireAuthAllowUnverified(req, res, next);
+  // Sincronizzazione registrazioni: basta un account Firebase valido, anche senza email verificata.
+  if (req.path === "/meetings" || req.path.startsWith("/meetings/")) {
+    return requireAuthAllowUnverified(req, res, next);
+  }
   return requireAuth(req, res, next);
 });
 
@@ -1664,6 +1668,93 @@ app.delete("/api/users/avatar", (req, res) => {
   } catch (err: any) {
     console.error("[API error]", err);
     res.status(500).json({ success: false, error: "Errore interno del server" });
+  }
+});
+
+const MEETING_MAX_CHARS = 900_000;
+const MEETING_ID_PATTERN = /^[A-Za-z0-9_-]{1,160}$/;
+
+function userMeetingsRef(uid: string) {
+  return getFirestore().collection("users").doc(uid).collection("meetings");
+}
+
+function validIsoDate(value: unknown, fallback: string): string {
+  const raw = cleanText(value, 60);
+  const parsed = new Date(raw);
+  return raw && !Number.isNaN(parsed.getTime()) ? parsed.toISOString() : fallback;
+}
+
+function validMeetingId(value: unknown): string {
+  const id = cleanText(value, 160);
+  return MEETING_ID_PATTERN.test(id) ? id : "";
+}
+
+app.get("/api/meetings", async (req, res) => {
+  try {
+    const snapshot = await userMeetingsRef(req.authUser!.uid).get();
+    const meetings = snapshot.docs.map((doc) => doc.data());
+    meetings.sort((a, b) => {
+      const aTime = new Date(String(a.createdAt || a.date || "")).getTime() || 0;
+      const bTime = new Date(String(b.createdAt || b.date || "")).getTime() || 0;
+      return bTime - aTime;
+    });
+    res.json({ success: true, meetings });
+  } catch (err: any) {
+    console.error("[Meetings API] Lettura non riuscita", err);
+    res.status(500).json({ success: false, error: "Errore caricamento registrazioni" });
+  }
+});
+
+app.post("/api/meetings", async (req, res) => {
+  try {
+    const rawMeeting = req.body?.meeting;
+    if (!rawMeeting || typeof rawMeeting !== "object" || Array.isArray(rawMeeting)) {
+      return res.status(400).json({ success: false, error: "Registrazione non valida" });
+    }
+
+    const id = validMeetingId(rawMeeting.id);
+    if (!id) {
+      return res.status(400).json({ success: false, error: "ID registrazione non valido" });
+    }
+    const raw = JSON.stringify(rawMeeting);
+    if (raw.length > MEETING_MAX_CHARS) {
+      return res.status(413).json({ success: false, error: "Registrazione troppo grande" });
+    }
+
+    // JSON dal client: ripuliamo i campi che non devono uscire dal dispositivo
+    // e qualsiasi identificativo di proprietà inviato dal client.
+    const meeting = JSON.parse(raw) as Record<string, any>;
+    delete meeting.audioPath;
+    delete meeting.userId;
+    delete meeting.uid;
+    delete meeting.ownerEmail;
+
+    const now = new Date().toISOString();
+    meeting.id = id;
+    meeting.title = cleanText(meeting.title, 300) || "Conversazione senza titolo";
+    meeting.type = cleanText(meeting.type, 80) || "Riunione";
+    meeting.createdAt = validIsoDate(meeting.createdAt, now);
+    meeting.updatedAt = validIsoDate(meeting.updatedAt, meeting.createdAt);
+
+    await userMeetingsRef(req.authUser!.uid).doc(id).set(meeting);
+    res.json({ success: true, meeting });
+  } catch (err: any) {
+    console.error("[Meetings API] Salvataggio non riuscito", err);
+    res.status(500).json({ success: false, error: "Errore sincronizzazione registrazione" });
+  }
+});
+
+app.delete("/api/meetings/:id", async (req, res) => {
+  try {
+    const id = validMeetingId(req.params.id);
+    if (!id) {
+      return res.status(400).json({ success: false, error: "ID registrazione non valido" });
+    }
+    await userMeetingsRef(req.authUser!.uid).doc(id).delete();
+    res.json({ success: true });
+  } catch (err: any) {
+    console.error("[Meetings API] Eliminazione non riuscita", err);
+    res.status(500).json({ success: false, error: "Errore eliminazione registrazione" });
   }
 });
 
