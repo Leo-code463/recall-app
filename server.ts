@@ -466,10 +466,10 @@ Restituisci ESCLUSIVAMENTE un JSON valido conforme a questa esatta struttura:
     },
     "actionItems": [
       {
-        "task": "Descrizione chiara, concreta ed attuabile dell'attività",
-        "assignee": "Nome della persona incaricata (es. 'Leonardo', 'Marco' o 'Team')",
-        "dueDate": "Data o scadenza concordata (es. 'Entro venerdì' o '15 Settembre')",
-        "priority": "Alta" | "Media" | "Bassa"
+        "task": "Attività breve e concreta, detta esplicitamente nella trascrizione",
+        "assignee": "SOLO se la persona incaricata è nominata nella trascrizione, altrimenti ometti questo campo",
+        "dueDate": "SOLO se una scadenza è detta esplicitamente, altrimenti ometti questo campo",
+        "priority": "Alta" | "Media" | "Bassa" (solo se si capisce dalla conversazione, altrimenti ometti)
       }
     ],
     "topics": ["Argomento 1", "Argomento 2"],
@@ -644,6 +644,8 @@ Titolo riunione: "${meetingTitle || "Riunione"}"
 Trascrizione completa o segmenti:
 ${transcriptToText(transcript)}
 
+REGOLE PER actionItems: includi SOLO attività che qualcuno dice esplicitamente di dover fare (es. "devo", "dobbiamo", "ricordami di", "mettimi l'appuntamento"). Non inventare attività, responsabili, scadenze o priorità. Se non ci sono attività esplicite restituisci "actionItems": []. Scrivi ogni task breve (max 12 parole), nella stessa lingua della trascrizione.
+
 Restituisci ESCLUSIVAMENTE un JSON valido conforme a questo schema:
 {
   "overview": "Panoramica dettagliata ed elegante di 2-4 frasi sugli argomenti centrali discussi, il contesto e i punti chiave.",
@@ -662,10 +664,10 @@ Restituisci ESCLUSIVAMENTE un JSON valido conforme a questo schema:
   },
   "actionItems": [
     {
-      "task": "Descrizione chiara, concreta ed attuabile dell'attività",
-      "assignee": "Nome della persona incaricata (es. 'Leonardo', 'Marco' o 'Team')",
-      "dueDate": "Data o scadenza concordata (es. 'Entro venerdì ore 18:00' o '15 Settembre')",
-      "priority": "Alta" | "Media" | "Bassa"
+      "task": "Attività breve e concreta, detta esplicitamente nella trascrizione",
+      "assignee": "SOLO se la persona incaricata è nominata nella trascrizione, altrimenti ometti questo campo",
+      "dueDate": "SOLO se una scadenza è detta esplicitamente, altrimenti ometti questo campo",
+      "priority": "Alta" | "Media" | "Bassa" (solo se si capisce dalla conversazione, altrimenti ometti)
     }
   ],
   "topics": ["Argomento 1", "Argomento 2", "Argomento 3"],
